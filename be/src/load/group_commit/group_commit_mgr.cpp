@@ -20,11 +20,13 @@
 #include <gen_cpp/Types_types.h>
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <chrono>
 
 #include "cloud/config.h"
 #include "common/compiler_util.h"
 #include "common/config.h"
+#include "common/exception.h"
 #include "common/status.h"
 #include "exec/pipeline/dependency.h"
 #include "runtime/cluster_info.h"
@@ -35,6 +37,7 @@
 #include "service/backend_options.h"
 #include "util/client_cache.h"
 #include "util/debug_points.h"
+#include "util/defer_op.h"
 #include "util/thrift_rpc_helper.h"
 #include "util/time.h"
 
@@ -53,7 +56,7 @@ std::string LoadBlockQueue::_get_load_ids() {
 }
 
 Status LoadBlockQueue::add_block(RuntimeState* runtime_state, std::shared_ptr<Block> block,
-                                 bool write_wal, UniqueId& load_id) {
+                                 bool write_wal, UniqueId& load_id, size_t* load_wal_end_offset) {
     DBUG_EXECUTE_IF("LoadBlockQueue.add_block.failed",
                     { return Status::InternalError("LoadBlockQueue.add_block.failed"); });
     DBUG_EXECUTE_IF("LoadBlockQueue.add_block.block_reuse_second", {
@@ -98,6 +101,10 @@ Status LoadBlockQueue::add_block(RuntimeState* runtime_state, std::shared_ptr<Bl
             if (!st.ok()) {
                 _cancel_without_lock(st);
                 return st;
+            }
+            _wal_appended_offset = _v_wal_writer->bytes_appended();
+            if (load_wal_end_offset) {
+                *load_wal_end_offset = _wal_appended_offset;
             }
         }
         if (!runtime_state->is_cancelled() && status.ok() &&
@@ -199,11 +206,84 @@ Status LoadBlockQueue::get_block(RuntimeState* runtime_state, Block* block, bool
     return Status::OK();
 }
 
-Status LoadBlockQueue::remove_load_id(const UniqueId& load_id) {
-    std::unique_lock l(mutex);
-    if (_load_ids_to_write_dep.find(load_id) != _load_ids_to_write_dep.end()) {
-        _load_ids_to_write_dep[load_id]->set_always_ready();
-        _load_ids_to_write_dep.erase(load_id);
+Status LoadBlockQueue::finish_wal_load(const UniqueId& load_id, size_t target,
+                                       std::shared_ptr<WalSyncWaiter> waiter, GroupCommitMgr& mgr) {
+    std::lock_guard lock(mutex);
+    RETURN_IF_ERROR(status);
+    if (_wal_closing) {
+        return Status::Cancelled("group commit WAL is closing");
+    }
+    target = std::max(target, _wal_header_end);
+    if (!_load_ids_to_write_dep.contains(load_id) || target <= _wal_synced_offset) {
+        waiter->result = _remove_load_id_without_lock(load_id);
+        return *waiter->result;
+    }
+    _pending_wal_acks.push_back({load_id, target, waiter});
+    waiter->finish_dep->block();
+    if (!_wal_sync_in_progress) {
+        _wal_sync_in_progress = true;
+        Status st;
+        ASSIGN_STATUS_IF_CATCH_EXCEPTION(
+                st = mgr.submit_wal_sync([queue = shared_from_this()] { queue->_run_wal_sync(); }),
+                st);
+        if (!st.ok()) {
+            _wal_sync_in_progress = false;
+            _cancel_without_lock(st);
+            return st;
+        }
+    }
+    return Status::OK();
+}
+
+void LoadBlockQueue::_run_wal_sync() {
+    std::unique_lock lock(mutex);
+    while (!_pending_wal_acks.empty()) {
+        // Appends after this snapshot can overlap the syscall, but are only
+        // credited by a later successful sync.
+        const size_t target = _wal_appended_offset;
+        lock.unlock();
+        Status st;
+        ASSIGN_STATUS_IF_CATCH_EXCEPTION(st = _v_wal_writer->sync(), st);
+        lock.lock();
+        if (!st.ok()) {
+            _cancel_without_lock(st);
+            break;
+        }
+        _wal_synced_offset = target;
+        _complete_wal_acks();
+    }
+    _wal_sync_in_progress = false;
+    _wal_sync_cv.notify_all();
+}
+
+void LoadBlockQueue::_complete_wal_acks() {
+    for (auto it = _pending_wal_acks.begin(); it != _pending_wal_acks.end();) {
+        if (status.ok() && it->end_offset > _wal_synced_offset) {
+            ++it;
+            continue;
+        }
+        auto st = _remove_load_id_without_lock(it->load_id);
+        it->waiter->result = status.ok() ? st : status;
+        // In this mode the internal transaction owns the final wakeup.
+        if (!wait_internal_group_commit_finish) {
+            it->waiter->finish_dep->set_ready();
+        }
+        it = _pending_wal_acks.erase(it);
+    }
+}
+
+Status LoadBlockQueue::remove_load_id(const UniqueId& load_id, bool check_status) {
+    std::lock_guard lock(mutex);
+    if (check_status) {
+        RETURN_IF_ERROR(status);
+    }
+    return _remove_load_id_without_lock(load_id);
+}
+
+Status LoadBlockQueue::_remove_load_id_without_lock(const UniqueId& load_id) {
+    if (auto it = _load_ids_to_write_dep.find(load_id); it != _load_ids_to_write_dep.end()) {
+        it->second->set_always_ready();
+        _load_ids_to_write_dep.erase(it);
         for (auto read_dep : _read_deps) {
             read_dep->set_ready();
         }
@@ -241,10 +321,14 @@ void LoadBlockQueue::cancel(const Status& st) {
 }
 
 void LoadBlockQueue::_cancel_without_lock(const Status& st) {
+    if (!status.ok()) {
+        return; // Preserve the first error for callers and pending ACKs.
+    }
     LOG(INFO) << "cancel group_commit, instance_id=" << load_instance_id << ", label=" << label
               << ", status=" << st.to_string();
     status =
             Status::Cancelled("cancel group_commit, label=" + label + ", status=" + st.to_string());
+    _complete_wal_acks();
     size_t before_block_queues_bytes = _all_block_queues_bytes->load();
     while (!_block_queue.empty()) {
         const BlockData& block_data = _block_queue.front();
@@ -801,6 +885,11 @@ GroupCommitMgr::GroupCommitMgr(ExecEnv* exec_env) : _exec_env(exec_env) {
                               .set_min_threads(1)
                               .set_max_threads(config::group_commit_insert_threads)
                               .build(&_thread_pool));
+    CHECK(ThreadPoolBuilder("GroupCommitWalSync")
+                  .set_min_threads(0)
+                  .set_max_threads(2)
+                  .build(&_wal_sync_pool)
+                  .ok());
     _all_block_queues_bytes = std::make_shared<std::atomic_size_t>(0);
     _group_commit_mem_tracker =
             MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD, "GroupCommit");
@@ -824,8 +913,22 @@ void GroupCommitMgr::stop() {
     if (_create_plan_thread.joinable()) {
         _create_plan_thread.join();
     }
+    // Submission is closed. Drain accepted ACKs before shutdown discards queued
+    // work. If starting the first worker failed, the pool retained a rejected task.
+    if (_wal_sync_pool->num_threads() > 0) {
+        _wal_sync_pool->wait();
+    }
+    _wal_sync_pool->shutdown();
     _thread_pool->shutdown();
     LOG(INFO) << "GroupCommitMgr is stopped";
+}
+
+Status GroupCommitMgr::submit_wal_sync(std::function<void()> task) {
+    std::lock_guard lock(_need_create_plan_lock);
+    if (_stopped) {
+        return Status::Cancelled("group commit manager stopped");
+    }
+    return _wal_sync_pool->submit_func(std::move(task));
 }
 
 void GroupCommitMgr::add_need_create_plan_table(int64_t table_id) {
@@ -921,14 +1024,29 @@ Status LoadBlockQueue::create_wal(int64_t db_id, int64_t tb_id, int64_t wal_id,
     std::string real_label = config::group_commit_wait_replay_wal_finish
                                      ? import_label + "_test_wait"
                                      : import_label;
-    RETURN_IF_ERROR(ExecEnv::GetInstance()->wal_mgr()->create_wal_path(
-            db_id, tb_id, wal_id, real_label, _wal_base_path, WAL_VERSION));
+    RETURN_IF_ERROR(wal_manager->create_wal_path(db_id, tb_id, wal_id, real_label, _wal_base_path,
+                                                 WAL_VERSION));
     _v_wal_writer = std::make_shared<VWalWriter>(db_id, tb_id, wal_id, real_label, wal_manager,
                                                  slot_desc, be_exe_version);
-    return _v_wal_writer->init();
+    auto st = _v_wal_writer->init();
+    if (!st.ok()) {
+        // Release the unpublished file before allowing another attempt with this WAL ID.
+        _v_wal_writer.reset();
+        wal_manager->discard_wal_path(wal_id);
+        return st;
+    }
+    _wal_header_end = _wal_appended_offset = _v_wal_writer->bytes_appended();
+    return Status::OK();
 }
 
 Status LoadBlockQueue::close_wal() {
+    {
+        // Normal EOS has released every producer. On cancellation no new sync can
+        // start, but the current leader may still be using the file descriptor.
+        std::unique_lock lock(mutex);
+        _wal_closing = true;
+        _wal_sync_cv.wait(lock, [&] { return !_wal_sync_in_progress; });
+    }
     if (_v_wal_writer != nullptr) {
         RETURN_IF_ERROR(_v_wal_writer->close());
     }

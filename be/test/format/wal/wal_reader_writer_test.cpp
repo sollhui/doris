@@ -19,6 +19,7 @@
 
 #include <array>
 #include <filesystem>
+#include <future>
 #include <memory>
 
 #include "agent/be_exec_version_manager.h"
@@ -26,11 +27,15 @@
 #include "core/data_type/data_type_number.h"
 #include "exec/exchange/vdata_stream_mgr.h"
 #include "exec/exchange/vdata_stream_recvr.h"
+#include "exec/pipeline/dependency.h"
 #include "gmock/gmock.h"
+#include "io/fs/file_writer.h"
 #include "io/fs/local_file_system.h"
+#include "load/group_commit/group_commit_mgr.h"
 #include "load/group_commit/wal/wal_file_reader.h"
 #include "load/group_commit/wal/wal_writer.h"
 #include "runtime/exec_env.h"
+#include "runtime/runtime_state.h"
 #include "service/brpc.h"
 #include "testutil/test_util.h"
 #include "util/proto_util.h"
@@ -143,6 +148,159 @@ TEST_F(WalReaderWriterTest, TestWriteAndRead1) {
     EXPECT_EQ(3, block_count);
 }
 
+enum class WalSyncOutcome { SUCCESS, IO_ERROR, CANCEL };
+
+class WalGroupSyncTest : public WalReaderWriterTest,
+                         public testing::WithParamInterface<WalSyncOutcome> {};
+
+TEST_P(WalGroupSyncTest, ConcurrentAsyncAcksShareWalSync) {
+    class MockWalFile final : public io::FileWriter {
+    public:
+        MOCK_METHOD(Status, sync, (), (override));
+        MOCK_METHOD(Status, appendv, (const Slice*, size_t), (override));
+        MOCK_METHOD(Status, close, (bool), (override));
+        MOCK_METHOD(const io::Path&, path, (), (const, override));
+        MOCK_METHOD(size_t, bytes_appended, (), (const, override));
+        MOCK_METHOD(State, state, (), (const, override));
+    };
+    std::string label = "wal_group_sync";
+    auto queue = std::make_shared<LoadBlockQueue>(UniqueId(), label, 1, 0, 1,
+                                                  std::make_shared<std::atomic_size_t>(0), false,
+                                                  60000, 1 << 20);
+    std::vector<TSlotDescriptor> slots;
+    queue->_v_wal_writer = std::make_shared<VWalWriter>(1, 1, 1, label, nullptr, slots,
+                                                        BeExecVersionManager::get_newest_version());
+    auto writer = std::make_shared<WalWriter>(_s_test_data_path + "/" + label);
+    auto file = std::make_unique<MockWalFile>();
+    size_t bytes = 0;
+    EXPECT_CALL(*file, appendv(_, _)).WillRepeatedly([&](const Slice* slices, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            bytes += slices[i].size;
+        }
+        return Status::OK();
+    });
+    EXPECT_CALL(*file, bytes_appended()).WillRepeatedly([&] { return bytes; });
+    const auto outcome = GetParam();
+    const auto timeout = std::chrono::seconds(5);
+    std::promise<void> first_sync, release_first, second_sync, release_second;
+    EXPECT_CALL(*file, sync())
+            .WillOnce([&] {
+                first_sync.set_value();
+                EXPECT_EQ(std::future_status::ready, release_first.get_future().wait_for(timeout));
+                return Status::OK();
+            })
+            .WillOnce([&] {
+                second_sync.set_value();
+                EXPECT_EQ(std::future_status::ready, release_second.get_future().wait_for(timeout));
+                return outcome == WalSyncOutcome::IO_ERROR ? Status::IOError("second sync failed")
+                                                           : Status::OK();
+            });
+    EXPECT_CALL(*file, close(false)).WillOnce(Return(Status::IOError("close failed")));
+    writer->_file_writer = std::move(file);
+    queue->_v_wal_writer->_wal_writer = writer;
+
+    RuntimeState state;
+    GroupCommitMgr mgr(nullptr);
+    std::array<UniqueId, 5> ids = {UniqueId(0, 1), UniqueId(0, 2), UniqueId(0, 3), UniqueId(0, 4),
+                                   UniqueId(0, 5)};
+    std::array<size_t, 5> ends {};
+    std::array<std::shared_ptr<WalSyncWaiter>, 5> waiters;
+    for (size_t i = 0; i < ids.size(); ++i) {
+        ASSERT_TRUE(queue->add_load_id(ids[i], std::make_shared<Dependency>(0, 0, label)).ok());
+        waiters[i] = std::make_shared<WalSyncWaiter>();
+        waiters[i]->finish_dep = std::make_shared<Dependency>(0, 0, label, true);
+    }
+    auto append = [&](size_t i) {
+        auto col = ColumnInt32::create();
+        col->insert_value(1);
+        auto block = std::make_shared<Block>(
+                ColumnsWithTypeAndName {{std::move(col), std::make_shared<DataTypeInt32>(), "k"}});
+        return queue->add_block(&state, block, true, ids[i], &ends[i]);
+    };
+    auto finish = [&](size_t i) {
+        return queue->finish_wal_load(ids[i], ends[i], waiters[i], mgr);
+    };
+    ASSERT_TRUE(append(4).ok());
+    ASSERT_TRUE(append(0).ok());
+    ASSERT_TRUE(append(1).ok());
+    ASSERT_TRUE(append(0).ok());
+    ASSERT_TRUE(finish(0).ok());
+    ASSERT_EQ(std::future_status::ready, first_sync.get_future().wait_for(timeout));
+    ASSERT_TRUE(append(2).ok());
+    ASSERT_TRUE(append(3).ok());
+    ASSERT_LT(ends[1], ends[0]);
+    ASSERT_LT(ends[0], ends[2]);
+    ASSERT_LT(ends[2], ends[3]);
+    // Load 1 finishes late, but its bytes were part of the first snapshot.
+    for (size_t i : {2, 3, 1}) {
+        ASSERT_TRUE(finish(i).ok());
+    }
+    for (size_t i = 0; i < 4; ++i) {
+        EXPECT_FALSE(waiters[i]->finish_dep->ready());
+        EXPECT_TRUE(queue->contain_load_id(ids[i]));
+    }
+    release_first.set_value();
+    ASSERT_EQ(std::future_status::ready, second_sync.get_future().wait_for(timeout));
+    for (size_t i = 0; i < 4; ++i) {
+        EXPECT_EQ(i < 2, waiters[i]->finish_dep->ready());
+        EXPECT_EQ(i >= 2, queue->contain_load_id(ids[i]));
+    }
+    // An EOS arriving after its bytes are durable skips the ongoing second sync.
+    ASSERT_TRUE(finish(4).ok());
+    EXPECT_TRUE(waiters[4]->finish_dep->ready());
+    EXPECT_FALSE(queue->contain_load_id(ids[4]));
+
+    if (outcome == WalSyncOutcome::CANCEL) {
+        queue->cancel(Status::Cancelled("batch cancelled"));
+        EXPECT_TRUE(waiters[2]->finish_dep->ready());
+        EXPECT_TRUE(waiters[3]->finish_dep->ready());
+    }
+    std::promise<void> closing;
+    auto close = std::async(std::launch::async, [&] {
+        closing.set_value();
+        return queue->close_wal();
+    });
+    closing.get_future().wait();
+    EXPECT_EQ(std::future_status::timeout, close.wait_for(std::chrono::milliseconds(10)));
+    release_second.set_value();
+    EXPECT_TRUE(close.get().ok());
+    mgr.stop();
+    for (size_t i = 0; i < ids.size(); ++i) {
+        EXPECT_TRUE(waiters[i]->finish_dep->ready());
+        EXPECT_FALSE(queue->contain_load_id(ids[i]));
+        ASSERT_TRUE(waiters[i]->result.has_value());
+        EXPECT_EQ(i < 2 || i == 4 || outcome == WalSyncOutcome::SUCCESS, waiters[i]->result->ok());
+    }
+    if (outcome != WalSyncOutcome::SUCCESS) {
+        EXPECT_FALSE(finish(3).ok());
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(SyncResult, WalGroupSyncTest,
+                         testing::Values(WalSyncOutcome::SUCCESS, WalSyncOutcome::IO_ERROR,
+                                         WalSyncOutcome::CANCEL));
+
+TEST_F(WalReaderWriterTest, StoppedWalSyncPoolReleasesPendingLoad) {
+    std::string label = "stopped_wal_sync";
+    auto queue = std::make_shared<LoadBlockQueue>(UniqueId(), label, 1, 0, 1,
+                                                  std::make_shared<std::atomic_size_t>(0), false,
+                                                  60000, 1 << 20);
+    GroupCommitMgr mgr(nullptr);
+    mgr.stop();
+    UniqueId id(0, 1);
+    ASSERT_TRUE(queue->add_load_id(id, std::make_shared<Dependency>(0, 0, label)).ok());
+    // Empty input still needs a newly created WAL header to be durable.
+    queue->_wal_appended_offset = queue->_wal_header_end = 16;
+    auto waiter = std::make_shared<WalSyncWaiter>();
+    waiter->finish_dep = std::make_shared<Dependency>(0, 0, label, true);
+    EXPECT_FALSE(queue->finish_wal_load(id, 0, waiter, mgr).ok());
+    EXPECT_TRUE(waiter->finish_dep->ready());
+    ASSERT_TRUE(waiter->result.has_value());
+    EXPECT_FALSE(waiter->result->ok());
+    EXPECT_FALSE(queue->contain_load_id(id));
+    EXPECT_TRUE(queue->close_wal().ok());
+}
+
 TEST_F(WalReaderWriterTest, TestReadIncompleteLastRecord) {
     PBlock first_block;
     PBlock last_block;
@@ -165,7 +323,9 @@ TEST_F(WalReaderWriterTest, TestReadIncompleteLastRecord) {
         std::string file_name = _s_test_data_path + "/incomplete_last_record_" + std::to_string(i);
         auto wal_writer = WalWriter(file_name);
         ASSERT_TRUE(wal_writer.init(io::global_local_filesystem()).ok());
-        ASSERT_TRUE(wal_writer.append_blocks({&first_block, &last_block}).ok());
+        ASSERT_TRUE(wal_writer.append_blocks({&first_block}).ok());
+        ASSERT_TRUE(wal_writer.sync().ok());
+        ASSERT_TRUE(wal_writer.append_blocks({&last_block}).ok());
         ASSERT_TRUE(wal_writer.finalize().ok());
         ASSERT_NO_THROW(std::filesystem::resize_file(file_name, truncated_sizes[i]));
 
