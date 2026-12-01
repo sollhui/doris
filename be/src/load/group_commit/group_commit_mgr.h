@@ -139,8 +139,11 @@ private:
     void _cancel_without_lock(const Status& st);
     std::string _get_load_ids();
 
-    // the set of load ids of all blocks in this queue
-    std::map<UniqueId, std::shared_ptr<Dependency>> _load_ids_to_write_dep;
+    struct LoadRegistration {
+        std::shared_ptr<Dependency> write_dep;
+        bool waiting_for_wal_ack = false;
+    };
+    std::map<UniqueId, LoadRegistration> _registered_loads;
     std::vector<std::shared_ptr<Dependency>> _read_deps;
     std::list<BlockData> _block_queue;
 

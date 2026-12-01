@@ -164,9 +164,8 @@ TEST_P(WalGroupSyncTest, ConcurrentAsyncAcksShareWalSync) {
         MOCK_METHOD(State, state, (), (const, override));
     };
     std::string label = "wal_group_sync";
-    auto queue = std::make_shared<LoadBlockQueue>(UniqueId(), label, 1, 0, 1,
-                                                  std::make_shared<std::atomic_size_t>(0), false,
-                                                  60000, 1 << 20);
+    auto queue = std::make_shared<LoadBlockQueue>(
+            UniqueId(), label, 1, 0, 1, std::make_shared<std::atomic_size_t>(0), false, 60000, 1);
     std::vector<TSlotDescriptor> slots;
     queue->_v_wal_writer = std::make_shared<VWalWriter>(1, 1, 1, label, nullptr, slots,
                                                         BeExecVersionManager::get_newest_version());
@@ -245,10 +244,30 @@ TEST_P(WalGroupSyncTest, ConcurrentAsyncAcksShareWalSync) {
         EXPECT_EQ(i < 2, waiters[i]->finish_dep->ready());
         EXPECT_EQ(i >= 2, queue->contain_load_id(ids[i]));
     }
+    // The byte threshold has been reached but producer 4 can still append.
+    auto read_dep = std::make_shared<Dependency>(0, 0, label, true);
+    queue->append_read_dependency(read_dep);
+    bool found = false;
+    bool eos = false;
+    auto read = [&] {
+        Block block;
+        return queue->get_block(&state, &block, &found, &eos, read_dep);
+    };
+    do {
+        ASSERT_TRUE(read().ok());
+        EXPECT_FALSE(eos);
+    } while (found);
+    EXPECT_TRUE(read_dep->ready());
+
     // An EOS arriving after its bytes are durable skips the ongoing second sync.
     ASSERT_TRUE(finish(4).ok());
     EXPECT_TRUE(waiters[4]->finish_dep->ready());
     EXPECT_FALSE(queue->contain_load_id(ids[4]));
+    // Only producers 2 and 3 remain, both waiting for the paused second sync.
+    ASSERT_TRUE(read().ok());
+    EXPECT_FALSE(found);
+    EXPECT_FALSE(eos);
+    EXPECT_FALSE(read_dep->ready());
 
     if (outcome == WalSyncOutcome::CANCEL) {
         queue->cancel(Status::Cancelled("batch cancelled"));
@@ -264,6 +283,13 @@ TEST_P(WalGroupSyncTest, ConcurrentAsyncAcksShareWalSync) {
     EXPECT_EQ(std::future_status::timeout, close.wait_for(std::chrono::milliseconds(10)));
     release_second.set_value();
     EXPECT_TRUE(close.get().ok());
+    EXPECT_TRUE(read_dep->ready());
+    if (outcome == WalSyncOutcome::SUCCESS) {
+        EXPECT_TRUE(read().ok());
+        EXPECT_TRUE(eos);
+    } else {
+        EXPECT_FALSE(read().ok());
+    }
     mgr.stop();
     for (size_t i = 0; i < ids.size(); ++i) {
         EXPECT_TRUE(waiters[i]->finish_dep->ready());

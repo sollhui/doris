@@ -48,7 +48,7 @@ bvar::Adder<uint64_t> group_commit_block_by_memory_counter("group_commit_block_b
 std::string LoadBlockQueue::_get_load_ids() {
     std::stringstream ss;
     ss << "[";
-    for (auto& id : _load_ids_to_write_dep) {
+    for (auto& id : _registered_loads) {
         ss << id.first.to_string() << ", ";
     }
     ss << "]";
@@ -111,10 +111,10 @@ Status LoadBlockQueue::add_block(RuntimeState* runtime_state, std::shared_ptr<Bl
             _all_block_queues_bytes->load(std::memory_order_relaxed) >=
                     config::group_commit_queue_mem_limit) {
             group_commit_block_by_memory_counter << 1;
-            auto dep_it = _load_ids_to_write_dep.find(load_id);
-            DCHECK(dep_it != _load_ids_to_write_dep.end());
-            if (dep_it != _load_ids_to_write_dep.end() && dep_it->second) {
-                dep_it->second->block();
+            auto dep_it = _registered_loads.find(load_id);
+            DCHECK(dep_it != _registered_loads.end());
+            if (dep_it != _registered_loads.end() && dep_it->second.write_dep) {
+                dep_it->second.write_dep->block();
                 VLOG_DEBUG << "block add_block for load_id=" << load_id << ", memory="
                            << _all_block_queues_bytes->load(std::memory_order_relaxed)
                            << ". inner load_id=" << load_instance_id << ", label=" << label;
@@ -172,7 +172,16 @@ Status LoadBlockQueue::get_block(RuntimeState* runtime_state, Block* block, bool
             }
         }
         VLOG_DEBUG << "get_block for inner load_id=" << load_instance_id << ", but queue is empty";
-        if (!_need_commit.load()) {
+        // After the commit threshold, active producers can still need this reader to
+        // release memory backpressure. Once every producer is waiting for WAL sync,
+        // only ACK completion or cancellation can advance the empty queue. Both wake us.
+        const bool waiting_only_for_wal =
+                !_registered_loads.empty() &&
+                _pending_wal_acks.size() >= _registered_loads.size() &&
+                std::ranges::all_of(_registered_loads, [](const auto& load) {
+                    return load.second.waiting_for_wal_ack;
+                });
+        if (!_need_commit.load() || waiting_only_for_wal) {
             get_block_dep->block();
             VLOG_DEBUG << "block get_block for inner load_id=" << load_instance_id;
         }
@@ -190,15 +199,15 @@ Status LoadBlockQueue::get_block(RuntimeState* runtime_state, Block* block, bool
                    << ". txn_id=" << txn_id << ", label=" << label
                    << ", instance_id=" << load_instance_id << ", load_ids=" << _get_load_ids();
     }
-    if (_block_queue.empty() && _need_commit.load() && _load_ids_to_write_dep.empty()) {
+    if (_block_queue.empty() && _need_commit.load() && _registered_loads.empty()) {
         *eos = true;
     } else {
         *eos = false;
     }
     if (_all_block_queues_bytes->load(std::memory_order_relaxed) <
         config::group_commit_queue_mem_limit) {
-        for (auto& id : _load_ids_to_write_dep) {
-            id.second->set_ready();
+        for (auto& id : _registered_loads) {
+            id.second.write_dep->set_ready();
         }
         VLOG_DEBUG << "set ready for load_ids=" << _get_load_ids()
                    << ". inner load_id=" << load_instance_id << ", label=" << label;
@@ -214,11 +223,13 @@ Status LoadBlockQueue::finish_wal_load(const UniqueId& load_id, size_t target,
         return Status::Cancelled("group commit WAL is closing");
     }
     target = std::max(target, _wal_header_end);
-    if (!_load_ids_to_write_dep.contains(load_id) || target <= _wal_synced_offset) {
+    auto load = _registered_loads.find(load_id);
+    if (load == _registered_loads.end() || target <= _wal_synced_offset) {
         waiter->result = _remove_load_id_without_lock(load_id);
         return *waiter->result;
     }
     _pending_wal_acks.push_back({load_id, target, waiter});
+    load->second.waiting_for_wal_ack = true;
     waiter->finish_dep->block();
     if (!_wal_sync_in_progress) {
         _wal_sync_in_progress = true;
@@ -281,9 +292,9 @@ Status LoadBlockQueue::remove_load_id(const UniqueId& load_id, bool check_status
 }
 
 Status LoadBlockQueue::_remove_load_id_without_lock(const UniqueId& load_id) {
-    if (auto it = _load_ids_to_write_dep.find(load_id); it != _load_ids_to_write_dep.end()) {
-        it->second->set_always_ready();
-        _load_ids_to_write_dep.erase(it);
+    if (auto it = _registered_loads.find(load_id); it != _registered_loads.end()) {
+        it->second.write_dep->set_always_ready();
+        _registered_loads.erase(it);
         for (auto read_dep : _read_deps) {
             read_dep->set_ready();
         }
@@ -296,7 +307,7 @@ Status LoadBlockQueue::_remove_load_id_without_lock(const UniqueId& load_id) {
 
 bool LoadBlockQueue::contain_load_id(const UniqueId& load_id) {
     std::unique_lock l(mutex);
-    return _load_ids_to_write_dep.find(load_id) != _load_ids_to_write_dep.end();
+    return _registered_loads.find(load_id) != _registered_loads.end();
 }
 
 Status LoadBlockQueue::add_load_id(const UniqueId& load_id,
@@ -309,7 +320,7 @@ Status LoadBlockQueue::add_load_id(const UniqueId& load_id,
                 ", process_finish=" + (process_finish.load() ? "true" : "false") +
                 ", queue_status=" + status.to_string());
     }
-    _load_ids_to_write_dep[load_id] = put_block_dep;
+    _registered_loads[load_id] = {put_block_dep};
     group_commit_load_count.fetch_add(1);
     return Status::OK();
 }
@@ -340,8 +351,8 @@ void LoadBlockQueue::_cancel_without_lock(const Status& st) {
                << _all_block_queues_bytes->load() << ", queue size=" << _block_queue.size()
                << ", txn_id=" << txn_id << ", label=" << label
                << ", instance_id=" << load_instance_id << ", load_ids=" << _get_load_ids();
-    for (auto& id : _load_ids_to_write_dep) {
-        id.second->set_always_ready();
+    for (auto& id : _registered_loads) {
+        id.second.write_dep->set_always_ready();
     }
     for (auto read_dep : _read_deps) {
         read_dep->set_ready();
